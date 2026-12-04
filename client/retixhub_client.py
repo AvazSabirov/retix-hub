@@ -41,7 +41,7 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-VERSION = "1.0.30"
+VERSION = "1.0.31"
 APP_NAME = "RetixHub"          # служебное имя: папки, задачи, мьютекс
 APP_TITLE = "Retix Hub"        # то, что видит пользователь
 TUNNEL = "retixhub"
@@ -1418,6 +1418,42 @@ def ensure_autostart() -> None:
          "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])
 
 
+# Задача, созданная «schtasks /Create» (установщиком или программой), по умолчанию: «Останавливать задачу, если она
+# выполняется дольше 3 дней» и «Запускать только при питании от сети». Программа, запущенная при входе в Windows,
+# через 72 часа закрывалась Планировщиком без следа в crash.log (касса, работающая сутками, оставалась без сети
+# Retix Hub до ручного запуска), а ноутбук от батареи не запускал её вовсе. Снимаем оба ограничения.
+AUTOSTART_FIX_PS = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries "
+    "-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; "
+    f"Set-ScheduledTask -TaskName '{APP_NAME}' -Settings $s | Out-Null")
+
+
+def autostart_needs_fix() -> bool | None:
+    """None — задачи автозапуска нет; True — у неё предел времени или условие «только от сети»."""
+    rc, out = run(["schtasks", "/Query", "/TN", APP_NAME, "/XML"], timeout=30)
+    if rc != 0 or "<Task" not in out:
+        return None
+    limit = re.search(r"<ExecutionTimeLimit>\s*(\w+)\s*</ExecutionTimeLimit>", out)
+    on_battery = re.search(r"<DisallowStartIfOnBatteries>\s*false", out) and re.search(
+        r"<StopIfGoingOnBatteries>\s*false", out)
+    return not (limit and limit.group(1) == "PT0S" and on_battery)
+
+
+def fix_autostart() -> None:
+    """Снять у задачи автозапуска предел «3 дня» и условие питания от сети (при каждом запуске программы:
+    установщик при обновлении создаёт задачу заново — с ограничениями по умолчанию)."""
+    if not getattr(sys, "frozen", False) or not autostart_needs_fix():
+        return
+    rc, out = run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                   "-Command", AUTOSTART_FIX_PS], timeout=90)
+    if rc == 0 and autostart_needs_fix() is False:
+        log.info("автозапуск: снят предел Планировщика «3 дня» — программа больше не закрывается через 72 часа")
+    else:
+        log.warning("автозапуск: предел Планировщика «3 дня» не снят (%s): программа, запущенная при входе "
+                    "в Windows, закроется через 72 часа", " ".join(out.split())[:300] or f"код {rc}")
+
+
 def remove_autostart() -> None:
     run(["schtasks", "/Delete", "/TN", APP_NAME, "/F"])
 
@@ -2166,6 +2202,7 @@ class Worker(threading.Thread):
         self.radmin_checked = 0.0
         self.hosts_applied: list | None = None   # что записано в hosts в этом запуске (None — ещё не писали)
         self.hosts_checked = 0.0
+        self.autostart_checked = False           # предел «3 дня» у задачи автозапуска проверен в этом запуске
         self.hosts_error = ""
         self.remote_ok: bool | None = None       # RustDesk установлен и настроен (None — ещё не знаем)
         self.rustdesk_id = ""                    # ID RustDesk этого ПК (для облака RustDesk; сообщаем серверу)
@@ -3142,6 +3179,12 @@ class Worker(threading.Thread):
         if not self.state.get("autostart_done"):
             ensure_autostart()
             self.state.set(autostart_done=True)
+        if not self.autostart_checked:      # раз за запуск: задачу мог пересоздать установщик обновления
+            self.autostart_checked = True
+            try:
+                fix_autostart()
+            except Exception:  # noqa: BLE001
+                log.exception("автозапуск")
 
         if alive:
             self.status(Status.ONLINE, f"Подключено · {self.cfg['ip']}")
