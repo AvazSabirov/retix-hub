@@ -41,7 +41,7 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-VERSION = "1.0.29"
+VERSION = "1.0.30"
 APP_NAME = "RetixHub"          # служебное имя: папки, задачи, мьютекс
 APP_TITLE = "Retix Hub"        # то, что видит пользователь
 TUNNEL = "retixhub"
@@ -1201,6 +1201,91 @@ def ensure_direct_firewall(port: int) -> None:
         log.info("firewall: прямой путь — UDP %s из локальной сети", port)
 
 
+# ====================================================================== файл hosts: имена ПК компании
+# Через VPN Windows не находит другие ПК по имени: 1С клиент-сервер получает от кластера имя сервера (SRV0)
+# и пишет «Этот хост неизвестен», хотя в базе указан IP. Сервер (1.0.30+) присылает имена ПК других офисов
+# с их IP Retix Hub — программа держит их в своём блоке файла hosts. Чужие строки файла не меняются.
+
+# не Windows (запуск из исходников, тесты) — hosts не трогаем, тесты подставляют свой файл
+HOSTS_FILE: Path | None = (
+    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts" if WINDOWS else None)
+HOSTS_BEGIN = "# BEGIN Retix Hub"   # начало строки-метки: текст после него может меняться между версиями
+HOSTS_END = "# END Retix Hub"
+HOSTS_HEADER = f"{HOSTS_BEGIN} - company PC names, updated automatically, do not edit"
+HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+HOSTS_MAX = 250
+HOSTS_CHECK_EVERY = 300   # сек — заново сверяем файл (блок могли стереть руками или антивирусом)
+
+
+def hosts_entries(cfg: dict) -> list[tuple[str, str]] | None:
+    """[(ip, имя)] для hosts. None — сервер старый и поля не прислал: файл hosts не трогаем.
+    Только IP подсети компании и имена из букв, цифр и дефиса — в файл не попадёт ничего лишнего."""
+    items = cfg.get("hosts")
+    if not isinstance(items, list):
+        return None
+    own = socket.gethostname().lower()
+    out, seen = [], set()
+    for item in items[:HOSTS_MAX]:
+        if not isinstance(item, dict):
+            continue
+        ip, name = item.get("ip"), str(item.get("name") or "")
+        key = name.lower()
+        if not peer_ip_ok(ip, cfg["subnet"]) or not HOST_LABEL_RE.match(name) or name.isdigit() \
+                or key in seen or key == own:
+            continue
+        seen.add(key)
+        out.append((ip, name))
+    return sorted(out, key=lambda e: e[1].lower())
+
+
+def remove_hosts() -> None:
+    """Убрать свой блок из hosts (выход из сети, удаление программы)."""
+    try:
+        if apply_hosts([]):
+            log.info("hosts: блок Retix Hub убран")
+    except OSError as e:
+        log.warning("файл hosts: блок Retix Hub не убран (%s)", e)
+
+
+def _hosts_split(text: str) -> tuple[list[str], bool]:
+    """Строки файла без нашего блока и был ли блок. Метка начала без метки конца (файл обрезан) — убираем
+    только её: чужие строки после неё не трогаем."""
+    lines = text.splitlines()
+    start = next((i for i, s in enumerate(lines) if s.strip().startswith(HOSTS_BEGIN)), None)
+    if start is None:
+        return lines, False
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() == HOSTS_END), None)
+    return lines[:start] + lines[(end if end is not None else start) + 1:], True
+
+
+def apply_hosts(entries: list[tuple[str, str]]) -> bool:
+    """Записать свой блок в hosts (пустой список — убрать блок). True — файл изменён.
+    Файл читаем как latin-1: чужие строки (комментарии в любой кодировке) уходят назад байт в байт."""
+    if HOSTS_FILE is None:
+        return False
+    try:
+        raw = HOSTS_FILE.read_bytes()
+    except FileNotFoundError:
+        raw = b""
+    text = raw.decode("latin-1")
+    lines, had = _hosts_split(text)
+    if not had and not entries:
+        return False
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if entries:
+        lines += ([""] if lines else []) + [HOSTS_HEADER] + [f"{ip}\t{name}" for ip, name in entries] + [HOSTS_END]
+    nl = "\n" if raw and b"\r\n" not in raw else "\r\n"
+    new = (nl.join(lines) + nl if lines else "").encode("latin-1")
+    if new == raw:
+        return False
+    HOSTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    HOSTS_FILE.write_bytes(new)
+    if WINDOWS:
+        run(["ipconfig", "/flushdns"], timeout=15)   # забыть «хост неизвестен», запомненный до записи
+    return True
+
+
 RADMIN_PORT = 4899
 RADMIN_SERVER_SERVICE = "RServer3"   # служба Radmin Server 3
 RADMIN_CHECK_EVERY = 300             # сек — как часто проверять, стоит ли на этом ПК Radmin Server
@@ -2079,6 +2164,9 @@ class Worker(threading.Thread):
         self.reported = None                     # что последний раз сообщили серверу о локальной сети
         self.radmin_server: bool | None = None   # стоит ли здесь Radmin Server (None — ещё не проверяли)
         self.radmin_checked = 0.0
+        self.hosts_applied: list | None = None   # что записано в hosts в этом запуске (None — ещё не писали)
+        self.hosts_checked = 0.0
+        self.hosts_error = ""
         self.remote_ok: bool | None = None       # RustDesk установлен и настроен (None — ещё не знаем)
         self.rustdesk_id = ""                    # ID RustDesk этого ПК (для облака RustDesk; сообщаем серверу)
         self.rustdesk_id_at = 0.0
@@ -2199,6 +2287,10 @@ class Worker(threading.Thread):
             if self.state.get("fw_direct"):
                 ensure_direct_firewall(0)
                 self.state.set(fw_direct=0)
+            if self.state.get("hosts_applied"):
+                remove_hosts()
+                self.state.set(hosts_applied=False)
+                self.hosts_applied = None
             if self.state.get("remote_applied"):
                 disable_remote()
                 self.state.set(remote_applied="", remote_pw_pending="")
@@ -2322,6 +2414,25 @@ class Worker(threading.Thread):
             lines += ["", "--- журнал последней установки (setup.log, конец)",
                       setup.decode("utf-8", "replace").replace("\r", "").rstrip()]
         return "\n".join(lines + ["", "--- client.log", ""])
+
+    def _hosts_step(self, now: float):
+        """Имена ПК других офисов — в hosts: при изменении списка и раз в HOSTS_CHECK_EVERY."""
+        entries = hosts_entries(self.cfg)
+        if entries is None or (entries == self.hosts_applied and now - self.hosts_checked < HOSTS_CHECK_EVERY):
+            return
+        self.hosts_checked = now
+        try:
+            changed = apply_hosts(entries)
+        except OSError as e:
+            if str(e) != self.hosts_error:   # антивирус защищает hosts — пишем в журнал один раз, а не каждые 5 минут
+                log.warning("файл hosts не записан (%s): имена ПК других офисов не найдутся, работает только IP", e)
+                self.hosts_error = str(e)
+            return
+        self.hosts_error = ""
+        self.hosts_applied = entries
+        self.state.set(hosts_applied=bool(entries))
+        if changed:
+            log.info("hosts: %s", ", ".join(f"{name} {ip}" for ip, name in entries) or "блок Retix Hub убран")
 
     def _log_step(self, now: float):
         if self.cfg.get("log_request") is not True or now - self.log_sent_at < LOG_RETRY:
@@ -2970,6 +3081,12 @@ class Worker(threading.Thread):
         if want_fw != self.state.get("fw_subnet"):
             ensure_firewall(self.cfg["subnet"], ports)
             self.state.set(fw_subnet=want_fw)
+
+        # 4б. имена ПК других офисов — в файл hosts (1С клиент-сервер, общие папки по имени)
+        try:
+            self._hosts_step(now)
+        except Exception:  # noqa: BLE001
+            log.exception("файл hosts")
 
         # 5. удалённое управление (RustDesk) — по режиму из кабинета компании
         try:
@@ -5573,12 +5690,12 @@ def uninstall_cleanup() -> int:
     ПК вернётся в сеть сам."""
     state = State()
     for step in (Tunnel.uninstall, lambda: ensure_firewall(None), lambda: ensure_direct_firewall(0),
-                 remove_autostart, lambda: uninstall_remote(state)):
+                 remove_hosts, remove_autostart, lambda: uninstall_remote(state)):
         try:
             step()
         except Exception:  # noqa: BLE001
             log.exception("uninstall")
-    state.set(last_conf_hash="", fw_subnet="", fw_direct=0, autostart_done=False)
+    state.set(last_conf_hash="", fw_subnet="", fw_direct=0, autostart_done=False, hosts_applied=False)
     return 0
 
 

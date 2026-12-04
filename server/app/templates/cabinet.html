@@ -36,6 +36,8 @@
     <form method="post" action="/cabinet/settings">
       <label class="check"><input type="checkbox" name="require_approval" value="1" {{ 'checked' if company.require_approval }}> Новые ПК ждут одобрения</label>
       <label class="check"><input type="checkbox" name="full_lan" value="1" {{ 'checked' if company.full_lan }}> Разрешить любой трафик между ПК компании</label>
+      <label class="check"><input type="checkbox" name="hosts_names" value="1" {{ 'checked' if company.hosts_names }}> Находить компьютеры других офисов по имени (файл hosts)</label>
+      <p class="muted">Нужно, например, для 1С клиент-сервер: кластер называет свой компьютер по имени (SRV0), и без этой галочки 1С в другом офисе пишет «Этот хост неизвестен», даже если в базе указан IP. Программа (1.0.30+) записывает в файл hosts имена ПК компании из других офисов с их адресами 10.66.… и убирает их при выходе из сети. Компьютеры своего офиса не записываются — их имена и так находятся. Некоторые антивирусы (например, Dr.Web) запрещают менять hosts — тогда разрешите это Retix Hub в антивирусе.</p>
       <input type="hidden" name="share_name" value="{{ company.share_name }}">
       <label><span>Порты между ПК, если «любой трафик» выключен (общие папки Windows — 445)</span><input type="text" name="share_ports" value="{{ company.share_ports }}"></label>
       <p class="muted">По умолчанию ПК компании видят друг друга (ping), общие папки — те, к которым пользователь ПК сам открыл доступ, — и Radmin Server (порт 4899, подключение из Radmin Viewer).</p>

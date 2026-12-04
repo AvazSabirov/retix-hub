@@ -330,6 +330,49 @@ def wan_neighbors(conn, dev, company) -> list[dict]:
     return result
 
 
+# ---------- имена компьютеров (файл hosts) ----------
+# Программы, которые ищут компьютер по имени Windows, через VPN его не находят: имена в локальной сети
+# раздают NetBIOS/DNS роутера, а до сети Retix Hub они не доходят. Так ломается 1С клиент-сервер: в базе
+# указан IP, но кластер отвечает «работайте с SRV0», и клиент 1С падает с «Этот хост неизвестен». Сервер
+# отдаёт каждому ПК имена других ПК компании с их IP Retix Hub, программа пишет их в свой блок файла hosts
+# (клиент 1.0.30+), если в кабинете включено «Имена компьютеров — в файл hosts». ПК своего офиса (тот же внешний IP) не отдаём: их имена и так находятся в локальной сети,
+# и трафик к ним идёт по ней, а не через туннель.
+
+HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def hosts_entries(conn, dev, company) -> list[dict]:
+    """[{"ip": "10.66.1.40", "name": "SRV0"}, …]: другие активные ПК компании из других офисов.
+    Имя, которое носят два ПК компании (клон диска), не отдаём: неизвестно, какой из них нужен.
+    Только с галочкой в кабинете: антивирусы (Dr.Web) защищают hosts от записи — потому по умолчанию выключено.
+    Пустой список — программа убирает свой блок из hosts (галочку сняли)."""
+    if not company["hosts_names"] or device_status(dev) != "active":
+        return []
+    rows = conn.execute("SELECT id, ip, hostname, endpoint FROM devices WHERE company_id=? AND is_blocked=0 "
+                        "AND is_approved=1 ORDER BY id", (company["id"],)).fetchall()
+    count: dict[str, int] = {}
+    for r in rows:
+        key = (r["hostname"] or "").lower()
+        count[key] = count.get(key, 0) + 1
+    my_pub = _public_ip(dev["endpoint"] or "")
+    my_name = (dev["hostname"] or "").lower()
+    out = []
+    for r in rows:
+        name = r["hostname"] or ""
+        if r["id"] == dev["id"] or not HOST_LABEL_RE.match(name) or name.isdigit() \
+                or count[name.lower()] > 1 or name.lower() == my_name:
+            continue
+        if my_pub and _public_ip(r["endpoint"] or "") == my_pub:
+            continue                                    # один офис — имя найдётся в локальной сети
+        try:
+            if ipaddress.IPv4Address(r["ip"]) not in VPN_NET:
+                continue
+        except ValueError:
+            continue
+        out.append({"ip": r["ip"], "name": name})
+    return out
+
+
 # ---------- удалённое управление (RustDesk) ----------
 # На каждом ПК стоит официальный RustDesk без изменений. Клиент Retix Hub настраивает его: прямой доступ по IP
 # (порт REMOTE_PORT) только из подсети компании, серверы RustDesk не используются. Кто к кому подключился —
@@ -498,6 +541,7 @@ def client_config(conn, dev, company) -> dict:
         "direct_enabled": bool(company["full_lan"]),
         "direct": direct_neighbors(conn, dev, company),
         "direct_wan": wan_neighbors(conn, dev, company),   # ПК других офисов: прямой путь через интернет
+        "hosts": hosts_entries(conn, dev, company),   # имена ПК других офисов для файла hosts (клиент 1.0.30+)
         "time": int(time.time()),   # часы сервера: ПК пробуют прямой путь через интернет одновременно
         "remote": remote_config(conn, dev, company),   # удалённое управление (RustDesk), клиент 1.0.16+
         "log_request": bool(dev["log_requested_at"]),  # администратор ждёт журнал программы (клиент 1.0.21+)

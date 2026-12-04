@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS companies (
     speed_limit       INTEGER NOT NULL DEFAULT 0,  -- Мбит/с через сервер на всю компанию, 0 — без ограничения
     remote_mode       TEXT NOT NULL DEFAULT 'off', -- удалённое управление (RustDesk): off, ask — с согласием, auto — без
     remote_cloud      INTEGER NOT NULL DEFAULT 0,  -- RustDesk и через облако RustDesk (по ID, из-за пределов VPN)
+    hosts_names       INTEGER NOT NULL DEFAULT 0,  -- имена ПК других офисов — в hosts (клиент 1.0.30+)
     tg_chat_id        TEXT NOT NULL DEFAULT '',    -- группа Telegram компании: запросы на подключение ПК
     tg_chat_title     TEXT NOT NULL DEFAULT '',
     tg_link_code      TEXT NOT NULL DEFAULT '',    -- одноразовый код из кабинета: /link@бот КОД в группе
@@ -203,6 +204,7 @@ MIGRATIONS = [
     ("companies", "speed_limit", "INTEGER NOT NULL DEFAULT 0"),
     ("companies", "remote_mode", "TEXT NOT NULL DEFAULT 'off'"),
     ("companies", "remote_cloud", "INTEGER NOT NULL DEFAULT 0"),
+    ("companies", "hosts_names", "INTEGER NOT NULL DEFAULT 0"),
     ("devices", "rustdesk_id", "TEXT NOT NULL DEFAULT ''"),
     ("companies", "tg_chat_id", "TEXT NOT NULL DEFAULT ''"),
     ("companies", "tg_chat_title", "TEXT NOT NULL DEFAULT ''"),

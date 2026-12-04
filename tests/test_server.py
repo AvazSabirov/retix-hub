@@ -2475,3 +2475,63 @@ class TestRoles:
         assert ctx.api.get("/api/me", headers=ctx.h(pc2["token"])).json()["status"] == "pending"
         _press(tg, f"ap:{pc2['device_id']}:0")
         assert ctx.api.get("/api/me", headers=ctx.h(pc2["token"])).json()["status"] == "active"
+
+
+# ---------------------------------------------------------------- имена ПК для файла hosts (1С по имени сервера)
+
+class TestHostsEntries:
+    @staticmethod
+    def _seen(pc, public_ip):
+        from app import db
+        conn = db.connect()
+        conn.execute("UPDATE devices SET endpoint=? WHERE id=?", (f"{public_ip}:4{pc['device_id']:04d}", pc["device_id"]))
+        conn.commit(); conn.close()
+
+    def _hosts(self, ctx, pc):
+        return ctx.api.get("/api/me", headers=ctx.h(pc["token"])).json()["hosts"]
+
+    @staticmethod
+    def _enable(ctx, login, on=True):
+        r = ctx.cabinet(login).post("/cabinet/settings", data={"share_name": "share", "share_ports": "445",
+                                                               **({"hosts_names": "1"} if on else {})},
+                                    follow_redirects=False)
+        assert "err" not in r.headers["location"], r.headers["location"]
+
+    def test_off_by_default(self, ctx):
+        """Dr.Web и другие антивирусы защищают hosts — без галочки в кабинете список пустой."""
+        ctx.company("firma1")
+        a = ctx.register("firma1", "A", hostname="PC-A")
+        ctx.register("firma1", "B", hostname="PC-B")
+        assert self._hosts(ctx, a) == []
+        self._enable(ctx, "firma1")
+        assert [h["name"] for h in self._hosts(ctx, a)] == ["PC-B"]
+        self._enable(ctx, "firma1", on=False)      # сняли галочку — пустой список: программа уберёт блок
+        assert self._hosts(ctx, a) == []
+
+    def test_other_offices_only_and_safe_names(self, ctx):
+        ctx.company("firma1"); self._enable(ctx, "firma1")
+        srv = ctx.register("firma1", "Сервер 1С", hostname="SRV0")
+        kassa = ctx.register("firma1", "Касса", hostname="KASSA-1")
+        buh = ctx.register("firma1", "Бухгалтерия", hostname="BUH")          # в одном офисе с сервером
+        clone1 = ctx.register("firma1", "Клон 1", hostname="DESKTOP-X")       # одинаковое имя — неизвестно, какой
+        clone2 = ctx.register("firma1", "Клон 2", hostname="desktop-x")
+        noname = ctx.register("firma1", "Без имени", hostname="")
+        self._seen(srv, "203.0.113.5"); self._seen(buh, "203.0.113.5")
+        self._seen(kassa, "198.51.100.9")
+        for pc in (clone1, clone2, noname):
+            self._seen(pc, "192.0.2.1")
+        assert self._hosts(ctx, kassa) == [{"ip": srv["ip"], "name": "SRV0"}, {"ip": buh["ip"], "name": "BUH"}]
+        assert self._hosts(ctx, srv) == [{"ip": kassa["ip"], "name": "KASSA-1"}]   # BUH — в своём офисе
+        # внешний IP ещё неизвестен — отдаём всех (кроме себя)
+        fresh = ctx.register("firma1", "Новый", hostname="NEW-PC")
+        assert {h["name"] for h in self._hosts(ctx, fresh)} == {"SRV0", "KASSA-1", "BUH"}
+
+    def test_blocked_and_other_companies_not_listed(self, ctx):
+        ctx.company("firma1"); ctx.company("firma2")
+        self._enable(ctx, "firma1"); self._enable(ctx, "firma2")
+        a = ctx.register("firma1", "A", hostname="PC-A")
+        b = ctx.register("firma1", "B", hostname="PC-B")
+        ctx.register("firma2", "C", hostname="PC-C")
+        assert self._hosts(ctx, a) == [{"ip": b["ip"], "name": "PC-B"}]
+        ctx.cabinet("firma1").post(f"/cabinet/devices/{b['device_id']}/block")
+        assert self._hosts(ctx, a) == []

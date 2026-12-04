@@ -270,8 +270,9 @@ class Client:
 
 
 @pytest.fixture(autouse=True)
-def patch_windows(monkeypatch):
+def patch_windows(monkeypatch, tmp_path):
     calls = []
+    monkeypatch.setattr(rc, "HOSTS_FILE", tmp_path / "hosts")   # файл hosts «Windows» — во временной папке
     monkeypatch.setattr(rc, "run", lambda args, timeout=60: (calls.append(args), (0, ""))[1])
     monkeypatch.setattr(rc, "local_addresses", lambda: None if LAN_NOW["addrs"] is None else list(LAN_NOW["addrs"]))
     monkeypatch.setattr(rc, "ensure_autostart", lambda: calls.append(["autostart"]))
@@ -544,12 +545,14 @@ def test_peer_link_icons():
 
 
 def test_hosts_never_touched(make_client, company, patch_windows):
-    """1.0.1: файл hosts не трогаем совсем (антивирусы, например Dr.Web, блокируют запись)."""
-    assert not hasattr(rc, "update_hosts") and not hasattr(rc, "HOSTS_FILE")
+    """Без галочки «имена в hosts» в кабинете файл hosts не трогаем (антивирусы, например Dr.Web, блокируют
+    запись — с 1.0.1 программа его не меняла, с 1.0.30 меняет только по выбору администратора компании)."""
+    rc.HOSTS_FILE.write_bytes(HOSTS_USER)
     a = make_client("PC1"); login(a, company, name="A"); a.step(2)
     b = make_client("PC2"); login(b, company, name="B"); b.step(3)
     b.w.logout()
-    assert not any("hosts" in " ".join(map(str, c)).lower() for c in patch_windows)
+    assert rc.HOSTS_FILE.read_bytes() == HOSTS_USER
+    assert not any("flushdns" in " ".join(map(str, c)).lower() for c in patch_windows)
 
 
 def test_firewall_on_every_pc(make_client, company):
@@ -2501,3 +2504,95 @@ def test_rustdesk_id_missing_reason():
     assert "облако RustDesk выключено" in rc.rustdesk_id_missing_reason(peer, off)
     assert "1.0.27" in rc.rustdesk_id_missing_reason(dict(peer, client_version="1.0.27"), on)
     assert "не ответил" in rc.rustdesk_id_missing_reason(peer, on)
+
+
+# ================================================================== файл hosts: имена ПК других офисов
+
+HOSTS_USER = "# Copyright (c) Microsoft\r\n# комментарий пользователя\r\n127.0.0.1 localhost\r\n".encode("cp1251")
+
+
+def test_apply_hosts_keeps_foreign_lines(tmp_path):
+    rc.HOSTS_FILE.write_bytes(HOSTS_USER)
+    assert rc.apply_hosts([("10.66.1.40", "SRV0"), ("10.66.1.7", "KASSA-1")]) is True
+    data = rc.HOSTS_FILE.read_bytes()
+    assert data.startswith(HOSTS_USER)                      # чужие строки (cp1251) — байт в байт
+    assert data.endswith(b"\r\n10.66.1.40\tSRV0\r\n10.66.1.7\tKASSA-1\r\n# END Retix Hub\r\n")
+    assert rc.apply_hosts([("10.66.1.40", "SRV0"), ("10.66.1.7", "KASSA-1")]) is False   # без изменений — не пишем
+    assert rc.apply_hosts([("10.66.1.41", "SRV0")]) is True
+    data = rc.HOSTS_FILE.read_bytes()
+    assert data.count(b"BEGIN Retix Hub") == 1 and b"KASSA-1" not in data and b"10.66.1.41\tSRV0" in data
+    assert rc.apply_hosts([]) is True                        # блок убран — файл как был
+    assert rc.HOSTS_FILE.read_bytes() == HOSTS_USER
+    assert rc.apply_hosts([]) is False
+
+
+def test_apply_hosts_lf_file_and_cut_block(tmp_path):
+    rc.HOSTS_FILE.write_bytes(b"127.0.0.1 localhost\n")
+    rc.apply_hosts([("10.66.1.40", "SRV0")])
+    assert rc.HOSTS_FILE.read_bytes() == (b"127.0.0.1 localhost\n\n" + rc.HOSTS_HEADER.encode()
+                                          + b"\n10.66.1.40\tSRV0\n# END Retix Hub\n")
+    # метка начала без метки конца (файл обрезали руками) — чужие строки после неё остаются
+    rc.HOSTS_FILE.write_bytes(b"# BEGIN Retix Hub old\n10.0.0.1 mine\n")
+    rc.apply_hosts([])
+    assert rc.HOSTS_FILE.read_bytes() == b"10.0.0.1 mine\n"
+    rc.HOSTS_FILE.unlink()
+    assert rc.apply_hosts([]) is False and not rc.HOSTS_FILE.exists()   # нет файла и нечего писать — не создаём
+
+
+def test_hosts_entries_only_safe(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "kassa-1")
+    cfg = {"subnet": "10.66.1.0/24", "hosts": [
+        {"ip": "10.66.1.40", "name": "SRV0"},
+        {"ip": "10.66.1.41", "name": "srv0"},                 # повтор имени
+        {"ip": "10.66.1.42", "name": "KASSA-1"},              # своё имя — не переписываем
+        {"ip": "10.66.2.5", "name": "OTHER"},                 # чужая подсеть
+        {"ip": "8.8.8.8", "name": "GOOGLE"},
+        {"ip": "10.66.1.43", "name": "EVIL\r\n8.8.8.8 bank"},  # перевод строки в hosts не попадёт
+        {"ip": "10.66.1.44", "name": "a b"}, {"ip": "10.66.1.45", "name": "-x"}, {"ip": "10.66.1.46", "name": "123"},
+        {"ip": "10.66.1.47 ", "name": "SPACE"}, "мусор", {"ip": "10.66.1.9", "name": "buh"},
+    ]}
+    assert rc.hosts_entries(cfg) == [("10.66.1.9", "buh"), ("10.66.1.40", "SRV0")]
+    assert rc.hosts_entries({"subnet": "10.66.1.0/24"}) is None      # старый сервер — hosts не трогаем
+
+
+def hosts_on(company, on=True):
+    company.cab.post(BASE + "/cabinet/settings", data={"share_name": "share", "share_ports": "445",
+                                                       **({"hosts_names": "1"} if on else {})})
+
+
+def test_hosts_from_server_and_removed_on_logout(make_client, company):
+    hosts_on(company)
+    srv = make_client("SRV0"); login(srv, company, name="Сервер 1С"); srv.step(2)
+    kassa = make_client("KASSA-1"); login(kassa, company, name="Касса"); kassa.step(2)
+    srv_ip = next(p["ip"] for p in kassa.peers if p["hostname"] == "SRV0")
+    text = rc.HOSTS_FILE.read_text("latin-1")
+    assert f"{srv_ip}\tSRV0" in text and "KASSA-1" not in text   # своё имя не пишем
+    assert kassa.state.get("hosts_applied") is True
+    kassa.w.logout()
+    assert "Retix Hub" not in rc.HOSTS_FILE.read_text("latin-1")
+    assert kassa.state.get("hosts_applied") is False
+
+
+def test_hosts_removed_when_setting_off(make_client, company):
+    hosts_on(company)
+    srv = make_client("SRV0"); login(srv, company, name="Сервер 1С"); srv.step()
+    kassa = make_client("KASSA-1"); login(kassa, company, name="Касса"); kassa.step(2)
+    assert "SRV0" in rc.HOSTS_FILE.read_text("latin-1")
+    hosts_on(company, on=False)
+    kassa.step()
+    assert "Retix Hub" not in rc.HOSTS_FILE.read_text("latin-1")
+
+
+def test_hosts_write_error_logged_once(make_client, company, monkeypatch, caplog):
+    hosts_on(company)
+    srv = make_client("SRV0"); login(srv, company, name="Сервер 1С"); srv.step()
+    kassa = make_client("KASSA-1"); login(kassa, company, name="Касса")
+
+    def denied(entries):
+        raise PermissionError("Отказано в доступе")
+    monkeypatch.setattr(rc, "apply_hosts", denied)
+    kassa.step()                                               # первый шаг ставит туннель
+    for _ in range(3):
+        kassa.w.hosts_checked = 0
+        assert kassa.step()["status"] == rc.Status.ONLINE   # туннель работает, hosts — не беда
+    assert sum("файл hosts не записан" in r.message for r in caplog.records) == 1
