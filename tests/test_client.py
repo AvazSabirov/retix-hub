@@ -2596,3 +2596,44 @@ def test_hosts_write_error_logged_once(make_client, company, monkeypatch, caplog
         kassa.w.hosts_checked = 0
         assert kassa.step()["status"] == rc.Status.ONLINE   # туннель работает, hosts — не беда
     assert sum("файл hosts не записан" in r.message for r in caplog.records) == 1
+
+
+# ================================================================== автозапуск: предел Планировщика «3 дня»
+
+TASK_XML_DEFAULT = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2"><Settings><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries><ExecutionTimeLimit>PT72H</ExecutionTimeLimit></Settings></Task>"""
+TASK_XML_FIXED = TASK_XML_DEFAULT.replace(">true<", ">false<").replace("PT72H", "PT0S")
+
+
+def test_autostart_limit_removed(monkeypatch, caplog):
+    """Задача автозапуска по умолчанию останавливает программу через 72 часа — снимаем предел при запуске."""
+    task, calls = {"xml": TASK_XML_DEFAULT}, []
+    caplog.set_level("INFO")
+
+    def fake_run(args, timeout=60):
+        calls.append(args[0])
+        if args[0] == "schtasks":
+            return 0, task["xml"]
+        task["xml"] = TASK_XML_FIXED                     # powershell Set-ScheduledTask
+        return 0, ""
+    monkeypatch.setattr(rc, "run", fake_run)
+    monkeypatch.setattr(rc.sys, "frozen", True, raising=False)
+    assert rc.autostart_needs_fix() is True
+    calls.clear(); rc.fix_autostart()
+    assert calls == ["schtasks", "powershell", "schtasks"] and "снят предел" in caplog.text
+    calls.clear(); rc.fix_autostart()
+    assert calls == ["schtasks"]                         # уже снят — PowerShell не запускаем
+    # нет элемента ExecutionTimeLimit — значит, действует 72 часа по умолчанию
+    task["xml"] = TASK_XML_FIXED.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "")
+    assert rc.autostart_needs_fix() is True
+    monkeypatch.setattr(rc, "run", lambda args, timeout=60: (1, "ОШИБКА: задача не найдена"))
+    assert rc.autostart_needs_fix() is None
+
+
+def test_autostart_fix_failure_logged(monkeypatch, caplog):
+    monkeypatch.setattr(rc, "run", lambda args, timeout=60: (0, TASK_XML_DEFAULT) if args[0] == "schtasks"
+                        else (1, "Set-ScheduledTask : Access denied"))
+    monkeypatch.setattr(rc.sys, "frozen", True, raising=False)
+    rc.fix_autostart()
+    assert "не снят" in caplog.text and "Access denied" in caplog.text
