@@ -31,17 +31,58 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
+
+# RetixHub.iss: SetupMutex. Установщик держит его, пока работает (и в другом сеансе — Global\).
+SETUP_MUTEXES = ("Global\\RetixHubSetupMutex", "RetixHubSetupMutex")
+SETUP_WAIT = 15 * 60   # сек — дольше установщика не ждём
+setup_waited = 0.0     # сколько программа ждала установщик при запуске (в журнал)
+
+
+def setup_running() -> bool:
+    """Идёт установка Retix Hub (обновление): установщик держит свой мьютекс. Мьютекс установщика с правами
+    администратора программа без них открыть не может (ERROR_ACCESS_DENIED) — значит, он тоже есть."""
+    if os.name != "nt":
+        return False
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.restype = ctypes.c_void_p
+    k.OpenMutexW.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_wchar_p)
+    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+    for name in SETUP_MUTEXES:
+        h = k.OpenMutexW(0x00100000, False, name)   # SYNCHRONIZE
+        if h:
+            k.CloseHandle(h)
+            return True
+        if ctypes.get_last_error() == 5:              # ERROR_ACCESS_DENIED: мьютекс есть, он чужой
+            return True
+    return False
+
+
+def wait_for_setup(timeout: float = SETUP_WAIT, pause: float = 2.0) -> float:
+    """Не стартовать посреди установки. Установщик сначала удаляет _internal и копирует файлы по одному: запущенная
+    в это время программа (страховочный перезапуск автообновления, ярлык, задача автозапуска) находит Python, но
+    ещё не находит _internal\\_tcl_data и падает: «Can't find a usable init.tcl … Tcl wasn't installed properly».
+    Поэтому ждём, пока установщик не закончит: до первого импорта Tcl/Tk и библиотек из подпапок _internal.
+    Возвращает, сколько секунд ждали."""
+    start = time.monotonic()
+    while setup_running() and time.monotonic() - start < timeout:
+        time.sleep(pause)
+    return time.monotonic() - start
+
+
+if __name__ == "__main__" and getattr(sys, "frozen", False) and not {"--selftest", "--uninstall"} & set(sys.argv):
+    setup_waited = wait_for_setup()
+
+import tkinter as tk  # noqa: E402 — после wait_for_setup: посреди установки Tcl/Tk ещё не скопирован
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
-from urllib.parse import urlparse
+from tkinter import messagebox, simpledialog, ttk  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
 
-import requests
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+import requests  # noqa: E402
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey  # noqa: E402
 
-VERSION = "1.0.31"
+VERSION = "1.0.32"
 APP_NAME = "RetixHub"          # служебное имя: папки, задачи, мьютекс
 APP_TITLE = "Retix Hub"        # то, что видит пользователь
 TUNNEL = "retixhub"
@@ -5763,6 +5804,8 @@ def main():
         signal_running_instance(show)
         return
     log.info("старт %s (%s)", VERSION, " ".join(sys.argv[1:]) or "без параметров")
+    if setup_waited >= 1:
+        log.info("запуск ждал окончания установки обновления %.0f с", setup_waited)
     show_event = create_show_event() if WINDOWS else None
     # всегда в трей (окно — из трея); --show — открыть окно сразу. Нужен вход — окно входа покажется само.
     app = App(State(), minimized="--show" not in sys.argv)

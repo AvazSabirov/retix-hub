@@ -2360,6 +2360,27 @@ def test_win81_build_config():
     assert "python-version: '3.11'" in wf and "PY81: ${{ steps.py311.outputs.python-path }}" in wf
 
 
+def test_no_start_during_setup(monkeypatch):
+    """Запуск посреди установки (страховочный перезапуск, ярлык) ждёт конца установки: иначе _internal\\_tcl_data
+    ещё не скопирована и окно падает «Can't find a usable init.tcl»."""
+    import re
+    src = (ROOT / "client" / "retixhub_client.py").read_text(encoding="utf-8")
+    assert src.index("setup_waited = wait_for_setup()") < src.index("import tkinter as tk")
+    assert src.index("setup_waited = wait_for_setup()") < src.index("import requests")
+    iss = (ROOT / "client" / "RetixHub.iss").read_text(encoding="utf-8-sig")
+    m = re.search(r"^SetupMutex=(.+)$", iss, re.M)
+    assert m and set(m.group(1).strip().split(",")) == set(rc.SETUP_MUTEXES)
+    assert not rc.setup_running()                        # не Windows — установки нет
+    busy = iter([True, True, False])
+    monkeypatch.setattr(rc, "setup_running", lambda: next(busy))
+    monkeypatch.setattr(rc.time, "sleep", lambda s: None)
+    rc.wait_for_setup(timeout=60)
+    with pytest.raises(StopIteration):                   # ждали, пока установщик не закончил
+        next(busy)
+    monkeypatch.setattr(rc, "setup_running", lambda: True)
+    assert rc.wait_for_setup(timeout=0) == pytest.approx(0, abs=1)   # зависший установщик — не вечно
+
+
 # ================================================================== блокировка программы паролем этого ПК
 
 def test_lock_password_hash():

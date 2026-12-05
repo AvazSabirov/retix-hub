@@ -82,7 +82,9 @@ DisableFinishedPage=yes
 
 CloseApplications=no
 RestartApplications=no
-SetupMutex=RetixHubSetupMutex
+; пока он есть, RetixHub.exe не стартует (ждёт конца установки): запущенная посреди копирования файлов
+; программа падала «Can't find a usable init.tcl» — _internal\_tcl_data ещё не скопирована (wait_for_setup)
+SetupMutex=RetixHubSetupMutex,Global\RetixHubSetupMutex
 ; журнал установки (в %TEMP%), в конце копируется в {app}\logs\setup.log
 SetupLogging=yes
 
