@@ -551,6 +551,19 @@ def _vpn_net(value) -> ipaddress.IPv4Network:
     return net
 
 
+WG_UNREACHABLE_TEXT = ("Сервер не получает пакеты WireGuard от этого ПК. Проверьте брандмауэр, антивирус и роутер: "
+                      "должен быть открыт исходящий UDP-порт {port}.")
+
+
+def wg_wait_text(cfg: dict | None) -> str:
+    """Текст статуса, пока туннель не отвечает. Сервер сам пересоздал пир и всё равно не видит handshake
+    (wg_unreachable в /api/me, сервер 1.0.32+) — пакеты до него не доходят, ждать бесполезно."""
+    if cfg and cfg.get("wg_unreachable") is True:
+        m = ENDPOINT_RE.match(str(cfg.get("endpoint") or ""))
+        return WG_UNREACHABLE_TEXT.format(port=m.group(1) if m else "51820")
+    return "Ожидание ответа сервера WireGuard…"
+
+
 def check_cfg(cfg: dict) -> None:
     """ValueError, если в конфигурации от сервера есть что-то кроме сети Retix Hub."""
     ip = _ipv4(cfg["ip"])
@@ -3101,7 +3114,8 @@ class Worker(threading.Thread):
 
         if reason:
             log.info("переустановка туннеля: %s", reason)
-            self.status(Status.CONNECTING, f"Подключение… ({reason})")
+            self.status(Status.CONNECTING, wg_wait_text(self.cfg) if reason == "нет связи с сервером"
+                        else f"Подключение… ({reason})")
             self.tunnel.install(conf)
             self.direct.reset()    # новый туннель — без прямых пиров, проверим их заново
             self.state.set(last_conf_hash=conf_hash)
@@ -3195,7 +3209,7 @@ class Worker(threading.Thread):
         if alive:
             self.status(Status.ONLINE, f"Подключено · {self.cfg['ip']}")
         else:
-            self.status(Status.CONNECTING, "Ожидание ответа сервера WireGuard…")
+            self.status(Status.CONNECTING, wg_wait_text(self.cfg))
 
 
 # ====================================================================== GUI

@@ -240,6 +240,8 @@ def me(ctx=Depends(current_device)):
     except Exception:  # noqa: BLE001 — /api/me отвечает в любом случае
         log.exception("пересоздание пира")
     cfg = services.client_config(conn, dev, company)
+    # пир пересоздан, а handshake всё нет — программа покажет подсказку про UDP (клиент 1.0.32+)
+    cfg["wg_unreachable"] = services.wg_unreachable(dev)
     cfg["wake"] = services.take_wake_jobs(conn, dev)   # разбудить выключенные ПК своей локальной сети
     return cfg
 

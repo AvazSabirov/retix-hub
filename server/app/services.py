@@ -99,6 +99,7 @@ def revive_peer(dev, now: float | None = None) -> bool:
     hs = dev["last_handshake"] or 0
     if device_status(dev) != "active" or not dev["token_hash"] or (hs and now - hs < PEER_RESET_AFTER):
         _stale_since.pop(dev["id"], None)
+        _last_reset.pop(dev["id"], None)
         return False
     # отсчёт от первого /api/me без handshake: сразу после регистрации или перезапуска сервера handshake ещё не успел
     since = _stale_since.setdefault(dev["id"], now)
@@ -110,6 +111,15 @@ def revive_peer(dev, now: float | None = None) -> bool:
     log.info("ПК %s (%s): handshake WireGuard не проходит %d с, а /api/me доступен — пир пересоздан",
              dev["id"], dev["ip"], int(now - hs) if hs else int(now - since))
     return True
+
+
+def wg_unreachable(dev, now: float | None = None) -> bool:
+    """Пир пересоздан не меньше PEER_RESET_AFTER назад, а handshake так и нет: дело не в сервере — пакеты WireGuard
+    от ПК, скорее всего, не доходят (UDP закрыт брандмауэром, антивирусом, роутером или провайдером)."""
+    now = time.time() if now is None else now
+    reset = _last_reset.get(dev["id"])
+    hs = dev["last_handshake"] or 0
+    return bool(reset) and now - reset >= PEER_RESET_AFTER and (not hs or hs < reset)
 
 
 def audit(conn, company_id, action: str, details: str = "") -> None:

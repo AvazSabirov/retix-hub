@@ -551,6 +551,25 @@ class TestWg:
         assert not services.revive_peer(dict(dev, is_approved=0), t + 5000)
         assert len(resets) == 2
 
+    def test_wg_unreachable(self, monkeypatch):
+        """Пир пересоздан 5 минут назад, а handshake так и нет — /api/me говорит программе, что UDP не доходит."""
+        from app import services, wg
+        monkeypatch.setattr(wg, "reset_peer", lambda pub, ip: None)
+        monkeypatch.setattr(services, "_stale_since", {})
+        monkeypatch.setattr(services, "_last_reset", {})
+        dev = {"id": 8, "is_blocked": 0, "is_approved": 1, "token_hash": "h", "public_key": "k=", "ip": "10.66.1.5",
+               "last_handshake": 0}
+        t = 2_000_000.0
+        services.revive_peer(dev, t)
+        assert not services.wg_unreachable(dev, t + 299)      # пир ещё не пересоздавали
+        assert services.revive_peer(dev, t + 300)
+        assert not services.wg_unreachable(dev, t + 599)      # после пересоздания ждём 5 минут
+        assert services.wg_unreachable(dev, t + 600)
+        ok = dict(dev, last_handshake=int(t + 650))           # подключился — подсказки нет, отметка снята
+        assert not services.wg_unreachable(ok, t + 660)
+        services.revive_peer(ok, t + 660)
+        assert not services.wg_unreachable(dev, t + 5000)
+
     def test_current_peers_parsing(self, monkeypatch):
         from app import wg
         monkeypatch.setattr(wg, "run", lambda *a, **k: "A=\t10.66.1.2/32\nB=\t(none)\n")
