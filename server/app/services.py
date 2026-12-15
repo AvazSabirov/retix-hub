@@ -84,6 +84,44 @@ def device_status(dev) -> str:
     return "active"
 
 
+# ПК спрашивает /api/me (HTTPS работает), а handshake WireGuard не проходит дольше PEER_RESET_AFTER — пир на сервере
+# пересоздаётся (wg.reset_peer), не чаще раза в PEER_RESET_EVERY. Лечит ПК, у которого часы были в будущем: сервер
+# отбрасывал его handshake как повтор, и ПК висел в «Подключение…», пока пир не удалят руками.
+PEER_RESET_AFTER = 300   # сек
+PEER_RESET_EVERY = 900   # сек
+_stale_since: dict[int, float] = {}
+_last_reset: dict[int, float] = {}
+
+
+def revive_peer(dev, now: float | None = None) -> bool:
+    """Вызывается из /api/me. True — пир пересоздан."""
+    now = time.time() if now is None else now
+    hs = dev["last_handshake"] or 0
+    if device_status(dev) != "active" or not dev["token_hash"] or (hs and now - hs < PEER_RESET_AFTER):
+        _stale_since.pop(dev["id"], None)
+        _last_reset.pop(dev["id"], None)
+        return False
+    # отсчёт от первого /api/me без handshake: сразу после регистрации или перезапуска сервера handshake ещё не успел
+    since = _stale_since.setdefault(dev["id"], now)
+    if now - since < PEER_RESET_AFTER or now - _last_reset.get(dev["id"], 0) < PEER_RESET_EVERY:
+        return False
+    _last_reset[dev["id"]] = now
+    with db.write_lock:
+        wg.reset_peer(dev["public_key"], dev["ip"])
+    log.info("ПК %s (%s): handshake WireGuard не проходит %d с, а /api/me доступен — пир пересоздан",
+             dev["id"], dev["ip"], int(now - hs) if hs else int(now - since))
+    return True
+
+
+def wg_unreachable(dev, now: float | None = None) -> bool:
+    """Пир пересоздан не меньше PEER_RESET_AFTER назад, а handshake так и нет: дело не в сервере — пакеты WireGuard
+    от ПК, скорее всего, не доходят (UDP закрыт брандмауэром, антивирусом, роутером или провайдером)."""
+    now = time.time() if now is None else now
+    reset = _last_reset.get(dev["id"])
+    hs = dev["last_handshake"] or 0
+    return bool(reset) and now - reset >= PEER_RESET_AFTER and (not hs or hs < reset)
+
+
 def audit(conn, company_id, action: str, details: str = "") -> None:
     conn.execute("INSERT INTO audit_log(company_id, action, details) VALUES (?,?,?)",
                  (company_id, action, details[:500]))

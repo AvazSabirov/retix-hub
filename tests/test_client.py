@@ -2637,3 +2637,13 @@ def test_autostart_fix_failure_logged(monkeypatch, caplog):
     monkeypatch.setattr(rc.sys, "frozen", True, raising=False)
     rc.fix_autostart()
     assert "не снят" in caplog.text and "Access denied" in caplog.text
+
+
+def test_wg_wait_text():
+    """Сервер пересоздал пир и всё равно не видит handshake — вместо «Ожидание…» подсказка про UDP-порт."""
+    assert rc.wg_wait_text(None) == "Ожидание ответа сервера WireGuard…"
+    assert rc.wg_wait_text({"endpoint": "vpn.test.uz:51820"}) == "Ожидание ответа сервера WireGuard…"
+    text = rc.wg_wait_text({"endpoint": "vpn.test.uz:51999", "wg_unreachable": True})
+    assert "UDP-порт 51999" in text and "брандмауэр" in text
+    assert "UDP-порт 51820" in rc.wg_wait_text({"endpoint": "", "wg_unreachable": True})
+    assert rc.wg_wait_text({"wg_unreachable": "1"}) == "Ожидание ответа сервера WireGuard…"   # только true
