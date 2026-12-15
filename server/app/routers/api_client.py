@@ -1,6 +1,7 @@
 """API для Windows-клиента."""
 import hmac
 import json
+import logging
 import time
 import zlib
 
@@ -11,6 +12,8 @@ from pydantic import BaseModel, Field
 from .. import db, services, telegram, updates, wg
 from ..auth import RateLimiter, check_pw, client_ip, login_check, login_failed, login_ok, new_token, sha256
 from ..config import REMOTE_PORT, TOKEN_ROTATE_SECONDS
+
+log = logging.getLogger("api")
 
 # Новый токен сервер отдаёт в этом заголовке. Клиент переходит на него сразу; старый действует,
 # пока клиент не пришёл с новым. После этого старый токен — только у копии: она отключает ПК.
@@ -232,6 +235,10 @@ def register(data: RegisterIn, request: Request, conn=Depends(db.get_db)):
 @router.get("/me")
 def me(ctx=Depends(current_device)):
     conn, dev, company = ctx
+    try:
+        services.revive_peer(dev)   # HTTPS есть, а WireGuard молчит — пересоздать пир (часы ПК были в будущем)
+    except Exception:  # noqa: BLE001 — /api/me отвечает в любом случае
+        log.exception("пересоздание пира")
     cfg = services.client_config(conn, dev, company)
     cfg["wake"] = services.take_wake_jobs(conn, dev)   # разбудить выключенные ПК своей локальной сети
     return cfg

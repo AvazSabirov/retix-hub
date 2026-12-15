@@ -524,6 +524,33 @@ class TestWg:
         assert "wg set wg0 peer moved= allowed-ips 10.66.1.6/32" in calls
         assert not any("keep=" in c for c in calls)          # не изменился — wg не запускается
 
+    def test_reset_peer(self, monkeypatch):
+        from app import wg
+        calls = []
+        monkeypatch.setattr(wg, "run", lambda args, **k: calls.append(" ".join(args)) or "")
+        wg.reset_peer("k=", "10.66.1.4")
+        assert calls == ["wg set wg0 peer k= remove", "wg set wg0 peer k= allowed-ips 10.66.1.4/32"]
+
+    def test_revive_peer(self, monkeypatch):
+        """ПК ходит в /api/me, а handshake нет 5 минут (часы были в будущем) — пир пересоздаётся, не чаще 15 минут."""
+        from app import services, wg
+        resets = []
+        monkeypatch.setattr(wg, "reset_peer", lambda pub, ip: resets.append((pub, ip)))
+        monkeypatch.setattr(services, "_stale_since", {})
+        monkeypatch.setattr(services, "_last_reset", {})
+        dev = {"id": 7, "is_blocked": 0, "is_approved": 1, "token_hash": "h", "public_key": "k=", "ip": "10.66.1.4",
+               "last_handshake": 0}
+        t = 1_000_000.0
+        assert not services.revive_peer(dev, t)               # только что стал «без handshake» — ждём
+        assert not services.revive_peer(dev, t + 299)
+        assert services.revive_peer(dev, t + 300) and resets == [("k=", "10.66.1.4")]
+        assert not services.revive_peer(dev, t + 600)         # повтор — не раньше чем через 15 минут
+        assert services.revive_peer(dev, t + 1200) and len(resets) == 2
+        fresh = dict(dev, last_handshake=int(t + 1250))       # связь есть — пир не трогаем, отсчёт сброшен
+        assert not services.revive_peer(fresh, t + 1260) and 7 not in services._stale_since
+        assert not services.revive_peer(dict(dev, is_approved=0), t + 5000)
+        assert len(resets) == 2
+
     def test_current_peers_parsing(self, monkeypatch):
         from app import wg
         monkeypatch.setattr(wg, "run", lambda *a, **k: "A=\t10.66.1.2/32\nB=\t(none)\n")

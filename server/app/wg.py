@@ -131,6 +131,14 @@ def sync_peers(desired: dict[str, str]) -> None:
             run(["wg", "set", WG_IF, "peer", pub, "allowed-ips", f"{ip}/32"])
 
 
+def reset_peer(public_key: str, ip: str) -> None:
+    """Удалить пир и сразу добавить снова: WireGuard забывает всё, что помнил о нём, в том числе метку времени
+    последнего handshake. Если часы ПК уходили вперёд (2124 год вместо 2026), сервер запомнил метку «из будущего»
+    и молча отбрасывает каждый новый handshake с правильным временем как повтор. Сам это не проходит никогда."""
+    run(["wg", "set", WG_IF, "peer", public_key, "remove"])
+    run(["wg", "set", WG_IF, "peer", public_key, "allowed-ips", f"{ip}/32"])
+
+
 def dump() -> list[dict]:
     """Состояние пиров: endpoint, latest handshake, трафик."""
     out = run(["wg", "show", WG_IF, "dump"], check=False)

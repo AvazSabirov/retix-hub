@@ -41,7 +41,7 @@ import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-VERSION = "1.0.31"
+VERSION = "1.0.32"
 APP_NAME = "RetixHub"          # служебное имя: папки, задачи, мьютекс
 APP_TITLE = "Retix Hub"        # то, что видит пользователь
 TUNNEL = "retixhub"
@@ -836,18 +836,24 @@ class Tunnel:
             cls.uninstall()
         CONF_FILE.write_text(conf_text, "utf-8")
         rc, out = run([str(WIREGUARD_EXE), "/installtunnelservice", str(CONF_FILE)])
+        if rc != 0 and "already installed" in out.lower():
+            # прежняя служба не успела удалиться за 10 с (бывает, пока открыто окно WireGuard) — ждём дольше и ещё раз
+            log.info("туннель ещё не удалён — повторяю")
+            cls.uninstall(wait=30)
+            rc, out = run([str(WIREGUARD_EXE), "/installtunnelservice", str(CONF_FILE)])
         if rc != 0:
             raise RuntimeError(f"WireGuard: {out.strip()}")
         log.info("туннель установлен")
 
     @classmethod
-    def uninstall(cls) -> None:
+    def uninstall(cls, wait: float = 10) -> None:
         run([str(WIREGUARD_EXE), "/uninstalltunnelservice", TUNNEL])
-        for _ in range(20):  # служба удаляется асинхронно
+        for _ in range(int(wait * 2)):  # служба удаляется асинхронно
             if cls.service_state() == "missing":
-                break
+                log.info("туннель удалён")
+                return
             time.sleep(0.5)
-        log.info("туннель удалён")
+        log.warning("туннель: служба не удалилась за %d с", wait)
 
     @staticmethod
     def start() -> None:
